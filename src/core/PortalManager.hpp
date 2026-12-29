@@ -177,7 +177,6 @@ class CPortalManager {
         std::condition_variable              loopSignal;
         std::mutex                           loopMutex;
         std::atomic<bool>                    shouldProcess = false;
-        std::mutex                           loopRequestMutex;
         std::mutex                           pollMutex;
         std::vector<pollfd>                  pollFds;
         std::vector<uint64_t>                pollIds; // one per pollFds entry, unique per registration

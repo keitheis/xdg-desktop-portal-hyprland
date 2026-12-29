@@ -6,6 +6,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -1207,7 +1208,7 @@ void CRemoteDesktopPortal::processEISEvents() {
                         const double X = std::clamp(eis_event_pointer_get_absolute_x(event), 0.0, sc<double>(extentW));
                         const double Y = std::clamp(eis_event_pointer_get_absolute_y(event), 0.0, sc<double>(extentH));
 
-                        s->virtualPointer->sendMotionAbsolute(time, sc<uint32_t>(X), sc<uint32_t>(Y), extentW, extentH);
+                        s->virtualPointer->sendMotionAbsolute(time, sc<uint32_t>(std::lround(X * 100.0)), sc<uint32_t>(std::lround(Y * 100.0)), extentW * 100, extentH * 100);
                     }
                     break;
                 }

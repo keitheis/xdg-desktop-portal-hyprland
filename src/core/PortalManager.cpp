@@ -524,26 +524,39 @@ void CPortalManager::startEventLoop() {
         exit(1);
     }
 
+    const int DBUS_FD = m_pConnection->getEventLoopPollData().fd;
+    const int WL_FD   = wl_display_get_fd(m_sWaylandConnection.display);
+    const int PW_FD   = pw_loop_get_fd(m_sPipewire.loop);
+
     // Core fds use the same fd-keyed dispatch as portals: registrations made
     // during portal construction must not change which service gets dispatched.
-    addFdToEventLoop(m_pConnection->getEventLoopPollData().fd, POLLIN, [this]() {
+    addFdToEventLoop(DBUS_FD, POLLIN, [this]() {
         while (m_pConnection->processPendingEvent()) {
             ;
         }
     });
-    addFdToEventLoop(wl_display_get_fd(m_sWaylandConnection.display), POLLIN, [this]() {
+    addFdToEventLoop(WL_FD, POLLIN, [this]() {
         if (!processWaylandEvents(true))
             terminate();
     });
-    addFdToEventLoop(pw_loop_get_fd(m_sPipewire.loop), POLLIN, [this]() {
+    addFdToEventLoop(PW_FD, POLLIN, [this]() {
         while (pw_loop_iterate(m_sPipewire.loop, 0) != 0) {
             ;
         }
     });
     addFdToEventLoop(m_sEventLoopInternals.wakeFd.get(), POLLIN, nullptr);
 
-    std::thread pollThr([this]() {
+    bool        pollProcessing = false;
+
+    std::thread pollThr([this, DBUS_FD, WL_FD, PW_FD, &pollProcessing]() {
         while (!m_bTerminate) {
+            {
+                std::unique_lock lk(m_sEventLoopInternals.loopMutex);
+                m_sEventLoopInternals.loopSignal.wait(lk, [this, &pollProcessing] { return !pollProcessing || m_bTerminate; });
+                if (m_bTerminate)
+                    break;
+            }
+
             std::vector<pollfd>   pollFds;
             std::vector<uint64_t> pollIds;
             {
@@ -590,8 +603,11 @@ void CPortalManager::startEventLoop() {
                     if (!(polled.revents & (POLLHUP | POLLERR | POLLNVAL)))
                         continue;
 
-                    Debug::log(CRIT, "[core] Disconnected from pollfd {}", polled.fd);
-                    fatal = true;
+                    if (polled.fd == DBUS_FD || polled.fd == WL_FD || polled.fd == PW_FD) {
+                        Debug::log(CRIT, "[core] Disconnected from core pollfd {}", polled.fd);
+                        fatal = true;
+                    } else
+                        Debug::log(LOG, "[core] Extra pollfd {} hung up or errored", polled.fd);
                 }
             }
 
@@ -608,7 +624,8 @@ void CPortalManager::startEventLoop() {
 
             Debug::log(TRACE, "[core] got poll event");
             {
-                std::lock_guard<std::mutex> lg(m_sEventLoopInternals.loopRequestMutex);
+                std::lock_guard<std::mutex> lk(m_sEventLoopInternals.loopMutex);
+                pollProcessing                      = true;
                 m_sEventLoopInternals.shouldProcess = true;
                 m_sEventLoopInternals.loopSignal.notify_all();
             }
@@ -650,7 +667,7 @@ void CPortalManager::startEventLoop() {
             m_mEventLock.unlock();
 
             if (notify) {
-                std::lock_guard<std::mutex> lg(m_sEventLoopInternals.loopRequestMutex);
+                std::lock_guard<std::mutex> lk(m_sEventLoopInternals.loopMutex);
                 m_sEventLoopInternals.shouldProcess = true;
                 m_sEventLoopInternals.loopSignal.notify_all();
             }
@@ -659,57 +676,64 @@ void CPortalManager::startEventLoop() {
 
     while (1) { // dbus events
         // wait for being awakened
-        std::unique_lock lk(m_sEventLoopInternals.loopMutex);
-        if (m_sEventLoopInternals.shouldProcess == false) // avoid a lock if a thread managed to request something already since we .unlock()ed
-            m_sEventLoopInternals.loopSignal.wait_for(lk, std::chrono::seconds(5), [this] { return m_sEventLoopInternals.shouldProcess == true; }); // wait for events
-
-        std::lock_guard<std::mutex> lg(m_sEventLoopInternals.loopRequestMutex);
-
-        if (m_bTerminate)
-            break;
-
-        m_sEventLoopInternals.shouldProcess = false;
-
-        std::lock_guard                      eventLock(m_mEventLock);
-
-        std::vector<pollfd>                  readyFds;
-        std::map<int, std::function<void()>> pollCallbacks;
         {
-            std::lock_guard<std::mutex> pollLock(m_sEventLoopInternals.pollMutex);
-            readyFds      = m_sEventLoopInternals.pollFds;
-            pollCallbacks = m_sEventLoopInternals.pollCallbacks;
-            for (auto& fd : m_sEventLoopInternals.pollFds)
-                fd.revents = 0;
+            std::unique_lock lk(m_sEventLoopInternals.loopMutex);
+            m_sEventLoopInternals.loopSignal.wait_for(lk, std::chrono::seconds(5), [this] { return m_sEventLoopInternals.shouldProcess || m_bTerminate; });
+
+            if (m_bTerminate)
+                break;
+
+            m_sEventLoopInternals.shouldProcess = false;
         }
 
-        for (pollfd p : readyFds) {
-            if (p.revents & POLLIN && pollCallbacks.contains(p.fd))
-                pollCallbacks[p.fd]();
+        {
+            std::lock_guard                      eventLock(m_mEventLock);
+
+            std::vector<pollfd>                  readyFds;
+            std::map<int, std::function<void()>> pollCallbacks;
+            {
+                std::lock_guard<std::mutex> pollLock(m_sEventLoopInternals.pollMutex);
+                readyFds      = m_sEventLoopInternals.pollFds;
+                pollCallbacks = m_sEventLoopInternals.pollCallbacks;
+                for (auto& fd : m_sEventLoopInternals.pollFds)
+                    fd.revents = 0;
+            }
+
+            for (pollfd p : readyFds) {
+                if ((p.revents & (POLLIN | POLLHUP | POLLERR)) && pollCallbacks.contains(p.fd))
+                    pollCallbacks[p.fd]();
+            }
+
+            // The Wayland callback terminates on fatal connection errors.
+            if (m_bTerminate)
+                break;
+
+            std::vector<CTimer*> toRemove;
+            for (auto& t : m_sTimersThread.timers) {
+                if (t->passed())
+                    toRemove.emplace_back(t.get());
+            }
+            // Callbacks may add timers and reallocate the owning vector.
+            for (const auto timer : toRemove) {
+                Debug::log(TRACE, "[core] calling timer {}", sc<void*>(timer));
+                timer->m_fnCallback();
+            }
+
+            if (!processWaylandEvents(false)) {
+                terminate();
+                break;
+            }
+
+            if (!toRemove.empty())
+                std::erase_if(m_sTimersThread.timers,
+                              [&](const auto& t) { return std::find_if(toRemove.begin(), toRemove.end(), [&](const auto& other) { return other == t.get(); }) != toRemove.end(); });
         }
 
-        // The Wayland callback terminates on fatal connection errors.
-        if (m_bTerminate)
-            break;
-
-        std::vector<CTimer*> toRemove;
-        for (auto& t : m_sTimersThread.timers) {
-            if (t->passed())
-                toRemove.emplace_back(t.get());
+        {
+            std::lock_guard<std::mutex> lk(m_sEventLoopInternals.loopMutex);
+            pollProcessing = false;
+            m_sEventLoopInternals.loopSignal.notify_all();
         }
-        // Callbacks may add timers and reallocate the owning vector.
-        for (const auto timer : toRemove) {
-            Debug::log(TRACE, "[core] calling timer {}", sc<void*>(timer));
-            timer->m_fnCallback();
-        }
-
-        if (!processWaylandEvents(false)) {
-            terminate();
-            break;
-        }
-
-        if (!toRemove.empty())
-            std::erase_if(m_sTimersThread.timers,
-                          [&](const auto& t) { return std::find_if(toRemove.begin(), toRemove.end(), [&](const auto& other) { return other == t.get(); }) != toRemove.end(); });
     }
 
     // Workers must stop using the event loop and timers before their resources
@@ -929,6 +953,7 @@ void CPortalManager::terminate() {
     }
 
     {
+        std::lock_guard lk(m_sEventLoopInternals.loopMutex);
         m_sEventLoopInternals.shouldProcess = true;
         m_sEventLoopInternals.loopSignal.notify_all();
     }
